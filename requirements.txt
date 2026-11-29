@@ -1,0 +1,2 @@
+pyTelegramBotAPI>=4.21
+telethon>=1.40
