@@ -1,0 +1,210 @@
+"""Эвент «перебив»: цена сообщения в чате растёт на 1⭐ с каждой ставкой (сообщением). Когда никто не перебивает idle секунд,
+побеждает последний — получает NFT. Цена сообщения ставится аккаунтом выдачи (ему нужны права админа в чате)."""
+import json
+import re
+import threading
+import time
+import traceback
+
+import db
+
+
+def slug_from_link(text):
+    t = (text or "").strip().split("?")[0].rstrip("/")
+    return t.split("/")[-1].strip() if t else ""
+
+
+def fmt_t(sec):
+    sec = int(sec)
+    return f"{sec // 60} мин {sec % 60} сек" if sec % 60 and sec >= 60 else (f"{sec // 60} мин." if sec >= 60 else f"{sec} сек.")
+
+
+def parse_time(tok, default=600):
+    """'10' = минуты, '90с'/'90s' = секунды, '2м' = минуты, '1.5' = полторы минуты. Возвращает секунды."""
+    t = (tok or "").strip().lower().replace(",", ".")
+    if not t:
+        return default
+    unit = 60
+    if t[-1] in "сs":
+        unit, t = 1, t[:-1]
+    elif t[-1] in "мm":
+        t = t[:-1]
+    return max(10, int(float(t) * unit))
+
+
+def _who(uid, uname):
+    return f"@{uname}" if uname else f'<a href="tg://user?id={int(uid)}">игрок</a>'
+
+
+class Auction:
+    def __init__(self, acc, say, pic=None, post=None, delete=None):
+        self.acc, self.say = acc, say
+        self.post, self.delete = post, delete       # post(chat, text)->message_id, delete(chat, message_id): живое табло
+        self.pic = pic or say                # pic(chat, text): сообщение с картинкой (старт эвента и победа)
+        self.lock = threading.RLock()
+        self.st = None
+        try:
+            self.st = json.loads(db.get("auction") or "null")
+        except ValueError:
+            self.st = None
+
+    def _save(self):
+        db.put("auction", json.dumps(self.st) if self.st else "null")
+
+    def active(self, chat=None):
+        return bool(self.st) and (chat is None or int(chat) == int(self.st["chat"]))
+
+    def start(self, chat, link, start_price=20, idle=600, step=1):
+        slug = slug_from_link(link)
+        if not slug:
+            raise ValueError("не вижу ссылку на NFT")
+        with self.lock:
+            if self.st:
+                raise RuntimeError("эвент уже идёт: /per stop — остановить")
+            nft = None
+            for g in self.acc.stock(max_age=0):
+                if (g.get("slug") or "").lower() == slug.lower():
+                    nft = g
+                    break
+            if not nft:
+                raise LookupError(f"NFT «{slug}» нет на складе аккаунта выдачи")
+            warn = ""
+            try:
+                self.acc.set_paid_price(chat, start_price)
+            except Exception as e:                              # нет прав админа у аккаунта: эвент идёт без платных сообщений, ставка = сообщение
+                print("цена сообщения не поставлена:", type(e).__name__, e)
+                virtual = True
+                warn = ("⚠️ Аккаунту выдачи нужны права админа в чате (изменение платных сообщений) — сообщения остаются бесплатными, "
+                        "перебив идёт «виртуально»: ставка = любое сообщение, цена растёт на табло.")
+            else:
+                virtual = False
+            self.st = {"chat": int(chat), "slug": nft["slug"], "title": f"{nft['title']} #{nft['num']}", "price": int(start_price),
+                       "start": int(start_price), "leader": None, "uname": "", "bids": 0, "last": time.time(), "idle": int(idle),
+                       "began": time.time(), "step": int(step), "income": 0, "virtual": virtual}
+            self._save()
+        self.pic(chat, f"🔥 <b>Эвент «Перебив»!</b>\nПриз: 💎 <b>{self.st['title']}</b>\n{'Каждое сообщение в чате — ставка, она растёт' if virtual else 'Каждое сообщение в чате стоит ⭐ и дорожает'} на {step}⭐ с каждой ставкой.\n"
+                       f"Сейчас: <b>{start_price}⭐</b>. Если никто не перебьёт {fmt_t(idle)} — побеждает последний!\n🚫 Админы чата в эвенте не участвуют.")
+        self.board(chat)
+        return warn
+
+    def on_message(self, uid, uname, chat, mid, text):
+        """True, если сообщение учтено как ставка."""
+        with self.lock:
+            st = self.st
+            if not st or int(chat) != st["chat"]:
+                return False
+            paid = st["price"]
+            prev = (st["leader"], st["uname"])
+            st["leader"], st["uname"] = int(uid), uname or ""
+            st["bids"] += 1
+            st["price"] = paid + st.get("step", 1)
+            st["income"] = st.get("income", 0) + paid
+            try:
+                db.inc_add("auction", paid, chat)
+            except Exception:
+                pass
+            st["last"] = time.time()
+            self._save()
+            nxt = st["price"]
+        try:
+            self.acc.set_paid_price(chat, nxt)
+        except Exception as e:
+            print("не поднял цену:", type(e).__name__, e)
+        head = f"⚔️ {_who(uid, uname)} перебил {_who(*prev)}!" if prev[0] and prev[0] != int(uid) else f"⚡ {_who(uid, uname)} делает ставку!"
+        self.board(chat, head)
+        return True
+
+    def board(self, chat, head=""):
+        """Табло: удаляет прошлое сообщение и ставит новое с лидером и временем до конца."""
+        st = self.st
+        if not st:
+            return
+        with self.lock:
+            left = max(0, st["idle"] - (time.time() - st["last"]))
+            shown = max(0, int(round(left / 10.0)) * 10) if left > 10 else int(left)     # табло тикает: 60 → 50 → 40 …
+            mm, ss = divmod(shown, 60)
+            tail = "\n🚨 <b>Последние секунды! Перебей, иначе победит лидер!</b>" if left <= 10 else "\n💬 Любое сообщение — ставка: таймер начнётся заново."
+            lead = _who(st["leader"], st["uname"]) if st["leader"] else "пока никого"
+            txt = ((head + "\n\n") if head else "") + (f"🔥 <b>Перебив</b> · 💎 {st['title']}\n👑 Лидер: {lead}\n💰 " + (f"Ставка: {st['price'] - st.get('step', 1)}⭐ · следующая {st['price']}⭐" if st["leader"] else f"Цена сообщения: {st['price']}⭐") + "\n"
+                                                 f"⏳ До победы лидера: <b>{mm}:{ss:02d}</b>" + tail)
+            old = st.get("board")
+            if old and self.delete:
+                try:
+                    self.delete(chat, old)
+                except Exception:
+                    pass
+            new = None
+            try:
+                new = self.post(chat, txt) if self.post else self.say(chat, txt)
+            except Exception as e:
+                print("табло:", type(e).__name__, e)
+            st["board"] = new
+            st["board_t"] = time.time()
+            self._save()
+
+    def stop(self, reason="Эвент остановлен"):
+        with self.lock:
+            st, self.st = self.st, None
+            self._save()
+        if st and st.get("board") and self.delete:
+            try:
+                self.delete(st["chat"], st["board"])
+            except Exception:
+                pass
+        if st:
+            try:
+                self.acc.set_paid_price(st["chat"], 0)
+            except Exception as e:
+                print("не сбросил цену:", type(e).__name__, e)
+            self.say(st["chat"], "⛔ " + reason + ". Сообщения снова бесплатные.")
+        return st
+
+    def status(self):
+        st = self.st
+        if not st:
+            return "Эвент «Перебив» не идёт."
+        left = max(0, int(st["idle"] - (time.time() - st["last"])))
+        who = (f"@{st['uname']}" if st["uname"] else (f"id{st['leader']}" if st["leader"] else "—"))
+        return (f"Перебив: {st['title']}, цена {st['price']}⭐, ставок {st['bids']}, лидер {who}, до конца без ставок {left} с")
+
+    def finish(self):
+        with self.lock:
+            st, self.st = self.st, None
+            self._save()
+        if not st:
+            return
+        chat = st["chat"]
+        if st.get("board") and self.delete:
+            try:
+                self.delete(chat, st["board"])
+            except Exception:
+                pass
+        try:
+            self.acc.set_paid_price(chat, 0)
+        except Exception as e:
+            print("не сбросил цену:", type(e).__name__, e)
+        if not st["leader"]:
+            return self.say(chat, "🏁 Эвент закончился: никто не сделал ставку. Сообщения снова бесплатные.")
+        try:
+            nft = next(g for g in self.acc.stock(max_age=0) if (g.get("slug") or "").lower() == st["slug"].lower())
+            self.acc.transfer(nft, st["leader"], st["uname"])
+            who = _who(st["leader"], st["uname"])
+            getattr(self, "pic_big", self.pic)(chat, f"🏆 <b>Победитель: {who}!</b>\nПриз 💎 {st['title']} отправлен. Последняя ставка: {st['price'] - st.get('step', 1)}⭐, всего ставок: {st['bids']}.")
+        except Exception as e:
+            traceback.print_exc()
+            self.say(chat, f"🏁 Эвент закончился, победитель id{st['leader']}, но отправить приз не вышло ({type(e).__name__}). Админ разберётся.")
+
+    def loop(self):
+        while True:
+            time.sleep(0.5)
+            try:
+                st = self.st
+                if st and time.time() - st["last"] >= st["idle"]:
+                    self.finish()
+                elif st and time.time() - st.get("board_t", 0) >= 10:
+                    self.board(st["chat"])
+            except Exception:
+                traceback.print_exc()
+
+    def start_loop(self):
+        threading.Thread(target=self.loop, daemon=True).start()

@@ -1,4 +1,3 @@
-"""SQLite: пользователи, баланс (внутренние звёзды), фильтры, журнал, «уже видели»."""
 import os
 import sqlite3
 import threading
@@ -12,18 +11,18 @@ _lock = threading.RLock()
 
 def init(path=None):
     global _c
-    path = path or os.path.join(config.DATA_DIR, "radar.db")
+    path = path or os.path.join(config.DATA_DIR, "drop.db")
     _c = sqlite3.connect(path, check_same_thread=False)
     _c.row_factory = sqlite3.Row
     _c.executescript("""
-    CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, name TEXT, uname TEXT DEFAULT '', bal INTEGER DEFAULT 0, notify_new INTEGER DEFAULT 1, ts INTEGER);
-    CREATE TABLE IF NOT EXISTS filters(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, gift_id TEXT, gift_title TEXT,
-        model TEXT DEFAULT '', backdrop TEXT DEFAULT '', symbol TEXT DEFAULT '', pmin INTEGER DEFAULT 0, pmax INTEGER DEFAULT 0,
-        auto INTEGER DEFAULT 0, on_ INTEGER DEFAULT 1, ts INTEGER);
-    CREATE TABLE IF NOT EXISTS tx(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, amount INTEGER, ref TEXT UNIQUE, ts INTEGER);
-    CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts INTEGER);
-    CREATE TABLE IF NOT EXISTS snipes(id INTEGER PRIMARY KEY AUTOINCREMENT, gift_id TEXT, gift_title TEXT, pmin INTEGER DEFAULT 0, pmax INTEGER, qty INTEGER DEFAULT 0, got INTEGER DEFAULT 0, on_ INTEGER DEFAULT 1, ts INTEGER);
-    CREATE TABLE IF NOT EXISTS buys(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, fid INTEGER, slug TEXT, title TEXT, price INTEGER, status TEXT, err TEXT DEFAULT '', ts INTEGER);
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS subs(chat INTEGER PRIMARY KEY, owner INTEGER, until INTEGER, title TEXT DEFAULT '', warned INTEGER DEFAULT 0, created INTEGER);
+    CREATE TABLE IF NOT EXISTS pending(uid INTEGER PRIMARY KEY, state TEXT, chat INTEGER DEFAULT 0, title TEXT DEFAULT '', ts INTEGER);
+    CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, chat INTEGER, stars INTEGER, days INTEGER, charge TEXT DEFAULT '', ts INTEGER);
+    CREATE TABLE IF NOT EXISTS ev_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER, kind TEXT, title TEXT, winner TEXT, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, stars INTEGER, chat INTEGER DEFAULT 0, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS drops(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, uname TEXT, chat INTEGER,
+        kind TEXT, title TEXT, stars INTEGER DEFAULT 0, status TEXT, err TEXT DEFAULT '', ts INTEGER);
     """)
     _c.commit()
 
@@ -40,130 +39,175 @@ def x(sql, a=()):
         return cur
 
 
-# ---- пользователи / баланс ----
-def user(uid, name="", uname=""):
-    x("INSERT OR IGNORE INTO users(uid,name,uname,ts) VALUES(?,?,?,?)", (uid, name, uname, int(time.time())))
-    if uname or name:
-        x("UPDATE users SET name=?, uname=? WHERE uid=?", (name, uname or "", uid))
+def get(k, default=None):
+    r = q("SELECT v FROM settings WHERE k=?", (k,))
+    return r[0]["v"] if r else default
 
 
-def get_user(uid):
-    r = q("SELECT * FROM users WHERE uid=?", (uid,))
-    return r[0] if r else None
+def put(k, v):
+    x("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 
 
-def bal(uid):
-    r = get_user(uid)
-    return r["bal"] if r else 0
+def drop_start(uid, uname, chat, kind, title, stars):
+    return x("INSERT INTO drops(uid,uname,chat,kind,title,stars,status,ts) VALUES(?,?,?,?,?,?,'try',?)",
+             (uid, uname or "", chat, kind, title, stars, int(time.time()))).lastrowid
 
 
-def credit(uid, n, kind, ref):
-    """Зачисляет n звёзд. ref уникален: повторный платёж/возврат не зачислится дважды. Возвращает новый баланс или None."""
-    with _lock:
-        cur = _c.execute("INSERT OR IGNORE INTO tx(uid,kind,amount,ref,ts) VALUES(?,?,?,?,?)", (uid, kind, n, ref, int(time.time())))
-        if cur.rowcount == 0:
-            return None
-        _c.execute("UPDATE users SET bal=bal+? WHERE uid=?", (n, uid))
-        _c.commit()
-        return bal(uid)
+def drop_set(i, status, err=""):
+    x("UPDATE drops SET status=?, err=? WHERE id=?", (status, err[:300], i))
 
 
-def debit(uid, n, kind, ref):
-    """Атомарно списывает n звёзд, если хватает. True/False."""
-    with _lock:
-        cur = _c.execute("UPDATE users SET bal=bal-? WHERE uid=? AND bal>=?", (n, uid, n))
-        if cur.rowcount == 0:
-            return False
-        _c.execute("INSERT OR IGNORE INTO tx(uid,kind,amount,ref,ts) VALUES(?,?,?,?,?)", (uid, kind, -n, ref, int(time.time())))
-        _c.commit()
-        return True
+def last_ok(uid):
+    r = q("SELECT MAX(ts) t FROM drops WHERE uid=? AND status IN ('ok','try')", (uid,))
+    return r[0]["t"] or 0
 
 
-# ---- фильтры ----
-def add_filter(uid, gift_id, title, model, backdrop, symbol, pmin, pmax, auto):
-    cur = x("INSERT INTO filters(uid,gift_id,gift_title,model,backdrop,symbol,pmin,pmax,auto,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (uid, str(gift_id), title, model, backdrop, symbol, pmin, pmax, int(auto), int(time.time())))
-    return cur.lastrowid
+def count_since(ts, chat=None):
+    if chat is not None:
+        return q("SELECT COUNT(*) c FROM drops WHERE status IN ('ok','try') AND ts>=? AND chat=?", (ts, chat))[0]["c"]
+    return q("SELECT COUNT(*) c FROM drops WHERE status IN ('ok','try') AND ts>=?", (ts,))[0]["c"]
 
 
-def filters(uid):
-    return q("SELECT * FROM filters WHERE uid=? ORDER BY id", (uid,))
+def stars_since(ts, chat=None):
+    if chat is not None:
+        return q("SELECT COALESCE(SUM(stars),0) s FROM drops WHERE kind='gift' AND status IN ('ok','try') AND ts>=? AND chat=?", (ts, chat))[0]["s"]
+    return q("SELECT COALESCE(SUM(stars),0) s FROM drops WHERE kind='gift' AND status IN ('ok','try') AND ts>=?", (ts,))[0]["s"]
 
 
-def get_filter(fid):
-    r = q("SELECT * FROM filters WHERE id=?", (fid,))
-    return r[0] if r else None
+def stats():
+    r = q("SELECT kind, status, COUNT(*) c FROM drops GROUP BY kind, status")
+    return {f"{x['kind']}/{x['status']}": x["c"] for x in r}
 
 
-def active_filters():
-    return q("SELECT * FROM filters WHERE on_=1")
+# ---- белый список чатов (раздача ТОЛЬКО в них) ----
+def chats():
+    raw = get("chats", "")
+    return {int(x) for x in raw.split(",") if x.strip().lstrip("-").isdigit()}
 
 
-def set_filter(fid, **kw):
-    for k, v in kw.items():
-        if k in ("on_", "auto"):
-            x(f"UPDATE filters SET {k}=? WHERE id=?", (int(v), fid))
+def chat_add(cid):
+    s = chats(); s.add(int(cid)); put("chats", ",".join(str(i) for i in sorted(s)))
 
 
-def del_filter(fid, uid):
-    x("DELETE FROM filters WHERE id=? AND uid=?", (fid, uid))
+def chat_del(cid):
+    s = chats(); s.discard(int(cid)); put("chats", ",".join(str(i) for i in sorted(s)))
 
 
-# ---- «уже видели» ----
-def seen_add(key):
-    return x("INSERT OR IGNORE INTO seen(key,ts) VALUES(?,?)", (key, int(time.time()))).rowcount > 0
+# ---- статистика ----
+def stats_report(since_ts=0):
+    ok = "status='ok' AND ts>=?"
+    tot = q(f"SELECT kind, COUNT(*) c, COALESCE(SUM(stars),0) s FROM drops WHERE {ok} GROUP BY kind", (since_ts,))
+    fail = q("SELECT COUNT(*) c FROM drops WHERE status='fail' AND ts>=?", (since_ts,))[0]["c"]
+    top = q(f"SELECT uid, MAX(uname) un, COUNT(*) c FROM drops WHERE {ok} GROUP BY uid ORDER BY c DESC LIMIT 5", (since_ts,))
+    chats = q(f"SELECT chat, COUNT(*) c FROM drops WHERE {ok} GROUP BY chat ORDER BY c DESC LIMIT 5", (since_ts,))
+    users = q(f"SELECT COUNT(DISTINCT uid) c FROM drops WHERE {ok}", (since_ts,))[0]["c"]
+    return {"tot": {r["kind"]: (r["c"], r["s"]) for r in tot}, "fail": fail, "top": top, "chats": chats, "users": users}
 
 
-def seen_has(key):
-    return bool(q("SELECT 1 FROM seen WHERE key=?", (key,)))
+# ---- подписки на чаты ----
+def sub_get(chat):
+    r = q("SELECT * FROM subs WHERE chat=?", (int(chat),))
+    return dict(r[0]) if r else None
 
 
-def seen_count(prefix):
-    return q("SELECT COUNT(*) c FROM seen WHERE key LIKE ?", (prefix + "%",))[0]["c"]
+def sub_active(chat, now=None):
+    s = sub_get(chat)
+    return bool(s) and s["until"] > (now or time.time())
 
 
-def seen_cleanup(days=3):
-    x("DELETE FROM seen WHERE key LIKE 'L:%' AND ts<?", (int(time.time()) - days * 86400,))
+def sub_add(chat, owner, days, title="", now=None):
+    """Продлевает подписку на чат (от конца текущей, если она ещё идёт). Возвращает новый срок (unix)."""
+    now = int(now or time.time())
+    cur = sub_get(chat)
+    base = max(now, cur["until"]) if cur else now
+    until = int(base + days * 86400)
+    if cur:
+        x("UPDATE subs SET owner=?, until=?, title=?, warned=0 WHERE chat=?", (int(owner), until, title or cur["title"], int(chat)))
+    else:
+        x("INSERT INTO subs(chat,owner,until,title,warned,created) VALUES(?,?,?,?,0,?)", (int(chat), int(owner), until, title, now))
+    return until
 
 
-# ---- покупки ----
-def buy_new(uid, fid, slug, title, price):
-    return x("INSERT INTO buys(uid,fid,slug,title,price,status,ts) VALUES(?,?,?,?,?,'try',?)", (uid, fid, slug, title, price, int(time.time()))).lastrowid
+def sub_drop(chat):
+    x("DELETE FROM subs WHERE chat=?", (int(chat),))
 
 
-def buy_set(bid, status, price=None, err=""):
-    x("UPDATE buys SET status=?, err=?, price=COALESCE(?,price) WHERE id=?", (status, err[:300], price, bid))
+def subs_of(uid):
+    return [dict(r) for r in q("SELECT * FROM subs WHERE owner=? ORDER BY until DESC", (int(uid),))]
 
 
-def users_notify_new():
-    return [r["uid"] for r in q("SELECT uid FROM users WHERE notify_new=1")]
+def subs_all():
+    return [dict(r) for r in q("SELECT * FROM subs ORDER BY until DESC")]
 
 
-# ---- снайпер (только владелец) ----
-def snipe_add(gift_id, title, pmin, pmax, qty):
-    return x("INSERT INTO snipes(gift_id,gift_title,pmin,pmax,qty,ts) VALUES(?,?,?,?,?,?)", (str(gift_id), title, pmin, pmax, qty, int(time.time()))).lastrowid
+def sub_warn(chat, level):
+    x("UPDATE subs SET warned=? WHERE chat=?", (level, int(chat)))
 
 
-def snipes():
-    return q("SELECT * FROM snipes ORDER BY id")
+def sub_chats(now=None):
+    now = now or time.time()
+    return {r["chat"] for r in q("SELECT chat FROM subs WHERE until>?", (now,))}
 
 
-def snipes_active():
-    return q("SELECT * FROM snipes WHERE on_=1 AND (qty=0 OR got<qty)")
+def pend_set(uid, state, chat=0, title=""):
+    x("INSERT INTO pending(uid,state,chat,title,ts) VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET state=excluded.state, chat=excluded.chat, title=excluded.title, ts=excluded.ts",
+      (int(uid), state, int(chat), title, int(time.time())))
 
 
-def snipe_get(i):
-    r = q("SELECT * FROM snipes WHERE id=?", (i,))
-    return r[0] if r else None
+def pend_get(uid):
+    r = q("SELECT * FROM pending WHERE uid=?", (int(uid),))
+    return dict(r[0]) if r else None
 
 
-def snipe_toggle(i):
-    x("UPDATE snipes SET on_=1-on_ WHERE id=?", (i,))
+def pend_clear(uid):
+    x("DELETE FROM pending WHERE uid=?", (int(uid),))
 
 
-def snipe_del(i):
-    x("DELETE FROM snipes WHERE id=?", (i,))
+def pay_add(uid, chat, stars, days, charge=""):
+    x("INSERT INTO payments(uid,chat,stars,days,charge,ts) VALUES(?,?,?,?,?,?)", (int(uid), int(chat), int(stars), int(days), charge or "", int(time.time())))
 
 
-def snipe_got(i):
-    x("UPDATE snipes SET got=got+1 WHERE id=?", (i,))
+def pay_total(since=0):
+    r = q("SELECT COUNT(*) c, COALESCE(SUM(stars),0) s FROM payments WHERE ts>=?", (since,))[0]
+    return r["c"], r["s"]
+
+
+def ev_log(chat, kind, title, winner):
+    x("INSERT INTO ev_log(chat,kind,title,winner,ts) VALUES(?,?,?,?,?)", (int(chat), kind, title, winner or "", int(time.time())))
+
+
+def ev_recent(n=8):
+    return [dict(r) for r in q("SELECT * FROM ev_log ORDER BY id DESC LIMIT ?", (n,))]
+
+
+def top_chat(chat, since):
+    return q("SELECT uid, MAX(uname) un, COUNT(*) c FROM drops WHERE status='ok' AND chat=? AND ts>=? GROUP BY uid ORDER BY c DESC LIMIT 10", (int(chat), since))
+
+
+def user_drops(uid, n=8):
+    tot = q("SELECT COUNT(*) c FROM drops WHERE status='ok' AND uid=?", (int(uid),))[0]["c"]
+    rows = q("SELECT kind, title, ts FROM drops WHERE status='ok' AND uid=? ORDER BY id DESC LIMIT ?", (int(uid), n))
+    return tot, rows
+
+
+def settings_clear(prefix):
+    x("DELETE FROM settings WHERE k LIKE ?", (prefix + "%",))
+
+
+# ---- экономика: доходы (подписки + платные сообщения «Перебива») ----
+def inc_add(kind, stars, chat=0):
+    x("INSERT INTO ledger(kind,stars,chat,ts) VALUES(?,?,?,?)", (kind, int(stars), int(chat), int(time.time())))
+
+
+def income_since(since):
+    """{'sub': звёзд с подписок, 'auction': звёзд с платных сообщений, 'total'}"""
+    sub = pay_total(since)[1]
+    au = q("SELECT COALESCE(SUM(stars),0) s FROM ledger WHERE kind='auction' AND ts>=?", (since,))[0]["s"]
+    return {"sub": sub, "auction": au, "total": sub + au}
+
+
+def spend_since(since):
+    """(звёзд на подарки, штук NFT)"""
+    g = q("SELECT COALESCE(SUM(stars),0) s FROM drops WHERE status='ok' AND kind='gift' AND ts>=?", (since,))[0]["s"]
+    n = q("SELECT COUNT(*) c FROM drops WHERE status='ok' AND kind='nft' AND ts>=?", (since,))[0]["c"]
+    return g, n
