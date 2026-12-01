@@ -645,7 +645,7 @@ def main(bot_factory=None, acc_factory=None):
         txt = f"🌧 <b>Небопад NFT!</b> Ближайшие {mins:g} мин. шансы получить подарок и NFT выше. Пишите в чат!"
         for c in sorted(allowed_chats()):
             pic_start(c, txt)
-        say(m.chat.id, f"Небопад запущен на {mins:g} мин., шанс ×{boost:g}, доля NFT +{getv("rain_add") * 100:g}%. Объявление отправлено в {len(allowed_chats())} чат(ов).")
+        say(m.chat.id, f"Небопад запущен на {mins:g} мин., шанс ×{boost:g}, доля NFT +{getv('rain_add') * 100:g}%. Объявление отправлено в {len(allowed_chats())} чат(ов).")
 
     @bot.message_handler(commands=["pereviv", "per", "pereb"])
     def per_cmd(m):
@@ -805,7 +805,8 @@ def main(bot_factory=None, acc_factory=None):
         p = drop.params(chat, mode == "sub")
         off = db.get(f"off:{chat}") == "1"
         s = db.sub_get(chat)
-        lines = [f"<b>⚙️ Чат {chat}</b>", f"Режим: {'владельца' if mode == 'main' else ('подписка до ' + fmt_until(s['until']) + f' (ещё {left_text(s["until"])})' if mode == 'sub' and s else 'бот не работает')}",
+        mode_txt = "владельца" if mode == "main" else ("подписка до " + fmt_until(s["until"]) + " (ещё " + left_text(s["until"]) + ")" if mode == "sub" and s else "бот не работает")
+        lines = [f"<b>⚙️ Чат {chat}</b>", f"Режим: {mode_txt}",
                  f"Раздача: <b>{'ВЫКЛ в этом чате' if off else 'ВКЛ'}</b>", f"Шанс: {p['chance'] * 100:g}% · пауза {p['cooldown']} с · мин. длина {p['min_len']}",
                  f"Лимиты: {p['max_hour']}/час · {p['day_stars']}⭐/сутки · подарки: {p['tiers']} · NFT: {p['nft_share'] * 100:g}%"]
         if drop.happy_left(chat):
