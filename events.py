@@ -174,7 +174,8 @@ class Events:
             if not winner:
                 self.notify_admin(f"⚠️ Эвент «{title}» в чате {chat}: приз не выдан ({res.get('err')})")
                 db.ev_log(chat, ev["type"], title, "ошибка выдачи")
-                return self.say(chat, f"🏁 Эвент «{title}» закончился, но выдать приз не вышло. Админ уже знает.")
+                hint = (" Аккаунт выдачи не знает победителя: напиши ему любое сообщение или поставь @username в профиле." if res.get("peer") else "")
+                return self.say(chat, f"🏁 Эвент «{title}» закончился, но выдать приз не вышло.{hint} Админ уже знает.")
             db.ev_log(chat, ev["type"], title, str(winner[0]))
             pz = f"🎁 {res['title']}" if res["kind"] == "gift" else f"💎 NFT {html.escape(res['title'])}"
             getattr(self, "pic_win", self.pic)(chat, f"🏆 <b>Эвент «{title}» завершён!</b>\n👏 Победитель: {mention(*winner)}\n✅ Приз {pz} отправлен.{extra}")

@@ -349,9 +349,9 @@ class Dropper:
         free = [g for g in by[price] if not g["limited"]] or by[price]
         return random.choice(free)
 
-    def pick_nft(self, free=False):
+    def pick_nft(self, free=False, skip=()):
         now = time.time()
-        stock = [g for g in self.acc.stock() if not g.get("can_at") or g["can_at"] <= now]
+        stock = [g for g in self.acc.stock() if (not g.get("can_at") or g["can_at"] <= now) and g.get("id") not in skip]
         if not stock:
             raise LookupError("на складе нет NFT, готовых к выдаче")
         if free:
@@ -371,7 +371,7 @@ class Dropper:
         if free and force is None:
             order = random.sample(["nft", "gift"], 2)                 # 50/50, второй вариант — запасной
         elif force == "nft":
-            order = ["nft"]
+            order = ["nft", "gift"]                                  # NFT выдать не вышло — запасной подарок за звёзды, чтобы победитель не остался ни с чем
         elif force == "gift":
             order = ["gift"]
         else:
@@ -386,11 +386,23 @@ class Dropper:
                     rec = None
                     try:
                         if kind == "nft":
-                            g, left, price = self.pick_nft(free)
-                            rec = db.drop_start(uid, uname, chat, "nft", f"{g['title']} #{g['num']}", 0)
-                            self.acc.transfer(g, uid, uname)
-                            db.drop_set(rec, "ok")
-                            return {"ok": True, "kind": "nft", "title": f"{g['title']} #{g['num']}", "stars": 0, "price": price}
+                            tried, last_e = set(), None
+                            for _ in range(4):                      # не вышло с одним NFT (заблокирован, нельзя передать) — берём другой
+                                g, left, price = self.pick_nft(free, tried)
+                                tried.add(g.get("id"))
+                                rec = db.drop_start(uid, uname, chat, "nft", f"{g['title']} #{g['num']}", 0)
+                                try:
+                                    self.acc.transfer(g, uid, uname)
+                                except gv.PeerNotFound:
+                                    raise
+                                except Exception as e:
+                                    db.drop_set(rec, "fail", f"{type(e).__name__}: {e}")
+                                    rec, last_e = None, e
+                                    print("NFT не передался, пробую другой:", type(e).__name__, e)
+                                    continue
+                                db.drop_set(rec, "ok")
+                                return {"ok": True, "kind": "nft", "title": f"{g['title']} #{g['num']}", "stars": 0, "price": price}
+                            raise last_e
                         left = 10 ** 9 if (force is not None or free) else self.day_budget_left(chat=chat, sub=sub)
                         g = self.pick_gift(p["tiers"] if stars is None else [stars], left, stars, free)
                         rec = db.drop_start(uid, uname, chat, "gift", f"Подарок {g['stars']}⭐", g["stars"])
