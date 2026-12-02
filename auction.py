@@ -43,6 +43,7 @@ class Auction:
         self.pic = pic or say                # pic(chat, text): сообщение с картинкой (старт эвента и победа)
         self.lock = threading.RLock()
         self.st = None
+        self.after_price = lambda: 20         # цена сообщения после эвента (бот.py подставляет настройку AFTER_PRICE)
         self.maxmid = {}                      # chat -> самый большой id сообщения, который видел бот (для отсева старых/запоздавших)
         try:
             self.st = json.loads(db.get("auction") or "null")
@@ -158,10 +159,10 @@ class Auction:
                 pass
         if st:
             try:
-                self.acc.set_paid_price(st["chat"], 0)
+                self.acc.set_paid_price(st["chat"], self.after_price())
             except Exception as e:
                 print("не сбросил цену:", type(e).__name__, e)
-            self.say(st["chat"], "⛔ " + reason + ". Сообщения снова бесплатные.")
+            self.say(st["chat"], "⛔ " + reason + f". Цена сообщения теперь {self.after_price()}⭐.")
         return st
 
     def status(self):
@@ -185,11 +186,11 @@ class Auction:
             except Exception:
                 pass
         try:
-            self.acc.set_paid_price(chat, 0)
+            self.acc.set_paid_price(chat, self.after_price())
         except Exception as e:
             print("не сбросил цену:", type(e).__name__, e)
         if not st["leader"]:
-            return self.say(chat, "🏁 Эвент закончился: никто не сделал ставку. Сообщения снова бесплатные.")
+            return self.say(chat, f"🏁 Эвент закончился: никто не сделал ставку. Цена сообщения теперь {self.after_price()}⭐.")
         try:
             nft = next(g for g in self.acc.stock(max_age=0) if (g.get("slug") or "").lower() == st["slug"].lower())
             self.acc.transfer(nft, st["leader"], st["uname"])

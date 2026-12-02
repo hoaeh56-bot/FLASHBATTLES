@@ -203,6 +203,7 @@ def main(bot_factory=None, acc_factory=None):
                 acc.delete_msg(chat, mid)
     auction = Auction(acc, say, pic_start, post, delete)
     auction.pic_big = pic_big
+    auction.after_price = lambda: max(0, int(drop._f("after_price", "AFTER_PRICE", 20)))
 
     # ---------- права и чаты ----------
     def is_owner_id(uid):
