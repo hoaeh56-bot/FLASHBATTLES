@@ -310,15 +310,28 @@ class Giver:
     async def _send_gift(self, gift_id, uid, username, text):
         from telethon import functions, types
         peer = await self._peer(uid, username)
-        inv = None
-        for kw in ({"message": types.TextWithEntities(text=text, entities=[]), "hide_name": False}, {"hide_name": False}, {}):
+        variants = []
+        if text:
+            variants.append({"message": types.TextWithEntities(text=text, entities=[]), "hide_name": False})
+        variants += [{"hide_name": False}, {}]                 # без подписи: некоторые подарки/сервер отвечают STARGIFT_MESSAGE_INVALID
+        last = None
+        for kw in variants:
             try:
                 inv = types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), **kw)
-                break
             except TypeError:
                 continue
-        form = await self.client(functions.payments.GetPaymentFormRequest(invoice=inv))
-        await self.client(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=inv))
+            try:
+                form = await self.client(functions.payments.GetPaymentFormRequest(invoice=inv))
+                await self.client(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=inv))
+                return
+            except Exception as e:
+                last = e
+                if "MESSAGE_INVALID" in str(e) or "TEXT_INVALID" in str(e):
+                    print("подпись к подарку не принята, шлю без неё:", e)
+                    continue
+                raise
+        if last:
+            raise last
 
     def send_gift(self, gift_id, uid, username="", text=""):
         if not self.authorized:
