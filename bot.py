@@ -267,14 +267,44 @@ def main(bot_factory=None, acc_factory=None):
         if (ch or chat_name) and not sub:
             promo = "\n\n" + "Подпишись на " + esc(ch or "") + (" и зайди в чат " + esc(chat_name) if chat_name else "") + ", общайся там, получая подарки и нфт!"
         who = r.get("who") or ""
-        return (f"👏 <b>{random.choice(PHRASES)}</b>\n🍀 Фортуна улыбнулась {who}!\n🎁 Ты выиграл {prize} от @{esc(botname)}\n✅ Подарок отправлен.\n\n"
+        line = "━━━━━━━━━━━━━━"
+        return (f"✨ {line} ✨\n👏 <b>{random.choice(PHRASES)}</b>\n🍀 Фортуна улыбнулась {who}!\n{line}\n"
+                f"🎁 <b>Приз:</b> {prize}\n✅ Отправлен от @{esc(botname)}\n{line}\n"
                 f"💬 Пиши сообщения в чате и получай шанс так же залутать подарки{left}{promo}")
 
     def announce(chat, reply, r, sub=False):
         r = dict(r, who=r.get("who") or "")
         pic(chat, win_text(r, chat, sub), reply)         # картинка показывается всегда (pics.send сам делает запасные попытки)
 
+    def bonus_roll(uid, uname, chat, mid):
+        """Бонусные призы (только в своих чатах): купон на подписку 1–2 дня вместо подарка. Возвращает True, если приз выдан этим."""
+        if random.random() >= max(0.0, min(1.0, drop._f("bonus_chance", "BONUS_CHANCE", 0.12))):
+            return False
+        days = random.choice([1, 2])
+        db.put(f"coupon:{uid}", int(float(db.get(f"coupon:{uid}") or 0)) + days)
+        who = f"@{esc(uname)}" if uname else f'<a href="tg://user?id={int(uid)}">победитель</a>'
+        pic(chat, f"✨ ━━━━━━━━━━━━━━ ✨\n🎉 <b>Джекпот!</b>\n🍀 {who} выиграл 🎫 <b>подписку на {days} {'день' if days == 1 else 'дня'}</b>!\n━━━━━━━━━━━━━━\n"
+                 f"🔑 Напиши <code>/promo</code> в своём чате (ты должен быть там админом) — бот заработает там на {days} {'день' if days == 1 else 'дня'}.", mid)
+        print(f"бонус: купон {days} дн. -> {uid}")
+        return True
+
+    @bot.message_handler(commands=["promo"])
+    def promo_cmd(m):
+        uid = m.from_user.id if m.from_user else 0
+        days = int(float(db.get(f"coupon:{uid}") or 0))
+        if days <= 0:
+            return say(m.chat.id, "У тебя нет купонов на подписку. Их можно выиграть в чате! 🎫", m.message_id)
+        if m.chat.type in ("private", "channel"):
+            return say(m.chat.id, f"У тебя 🎫 купон на {days} дн. Напиши /promo в своём чате (ты там админ), и бот заработает там.")
+        if not subs.is_chat_admin(m.chat.id, uid):
+            return say(m.chat.id, "⚠️ Купон активирует админ чата.", m.message_id)
+        until = db.sub_add(m.chat.id, uid, days, m.chat.title or str(m.chat.id))
+        db.put(f"coupon:{uid}", 0)
+        say(m.chat.id, f"✅ Подписка на {days} дн. активирована до {fmt_until(until)}! Настройки: /admin в личке с ботом.", m.message_id)
+
     def handle_drop(uid, uname, chat, mid, sub=False):
+        if not sub and bonus_roll(uid, uname, chat, mid):
+            return
         try:
             r = drop.give(uid, uname or "", chat, "Подарок за активность в чате", sub=sub)
         except Exception:
@@ -373,7 +403,9 @@ def main(bot_factory=None, acc_factory=None):
 
     # сообщения групп слышит и аккаунт выдачи (если он состоит в группе) — не зависит от прав бота
     if acc.authorized:
-        acc.on_message(lambda i: consider(i["uid"], i["uname"], i["chat"], i["mid"], i["text"], "acc"))
+        def _acc_msg(i):                                          # в отдельном потоке: сетевые вызовы не должны тормозить слушатель аккаунта
+            threading.Thread(target=consider, args=(i["uid"], i["uname"], i["chat"], i["mid"], i["text"], "acc"), daemon=True).start()
+        acc.on_message(_acc_msg)
 
     # =====================================================================================
     # Справка

@@ -44,6 +44,7 @@ class Auction:
         self.lock = threading.RLock()
         self.st = None
         self.after_price = lambda: 20         # цена сообщения после эвента (бот.py подставляет настройку AFTER_PRICE)
+        self._ev = threading.Event()
         self.maxmid = {}                      # chat -> самый большой id сообщения, который видел бот (для отсева старых/запоздавших)
         try:
             self.st = json.loads(db.get("auction") or "null")
@@ -99,6 +100,8 @@ class Auction:
             if mid and (mid <= st.get("base_mid", 0) or mid <= st.get("last_mid", 0)):
                 return False                       # сообщение старее начала эвента или старее текущей ставки — не ставка
             st["last_mid"] = max(mid, st.get("last_mid", 0))
+            if st["leader"] and int(uid) == int(st["leader"]):
+                return True                        # лидер пишет ещё раз: не ставка, таймер и цена не меняются, пока его не перебили
             paid = st["price"]
             prev = (st["leader"], st["uname"])
             st["leader"], st["uname"] = int(uid), uname or ""
@@ -112,13 +115,29 @@ class Auction:
             st["last"] = time.time()
             self._save()
             nxt = st["price"]
-        try:
-            self.acc.set_paid_price(chat, nxt)
-        except Exception as e:
-            print("не поднял цену:", type(e).__name__, e)
         head = f"⚔️ {_who(uid, uname)} перебил {_who(*prev)}!" if prev[0] and prev[0] != int(uid) else f"⚡ {_who(uid, uname)} делает ставку!"
-        self.board(chat, head)
+        self.st["head"] = head
+        self._ev.set()                              # цена и табло обновит фоновый поток — ставка регистрируется мгновенно
         return True
+
+    def _worker(self):
+        while True:
+            self._ev.wait()
+            self._ev.clear()
+            try:
+                st = self.st
+                if not st:
+                    continue
+                chat = st["chat"]
+                if not st.get("virtual"):
+                    try:
+                        self.acc.set_paid_price(chat, st["price"])
+                    except Exception as e:
+                        print("не поднял цену:", type(e).__name__, e)
+                head = st.pop("head", "") if self.st is st else ""
+                self.board(chat, head)
+            except Exception:
+                traceback.print_exc()
 
     def board(self, chat, head=""):
         """Табло: удаляет прошлое сообщение и ставит новое с лидером и временем до конца."""
@@ -126,6 +145,7 @@ class Auction:
         if not st:
             return
         with self.lock:
+            old = st.get("board")
             left = max(0, st["idle"] - (time.time() - st["last"]))
             shown = max(0, int(round(left / 10.0)) * 10) if left > 10 else int(left)     # табло тикает: 60 → 50 → 40 …
             mm, ss = divmod(shown, 60)
@@ -133,7 +153,7 @@ class Auction:
             lead = _who(st["leader"], st["uname"]) if st["leader"] else "пока никого"
             txt = ((head + "\n\n") if head else "") + (f"🔥 <b>Перебив</b> · 💎 {st['title']}\n👑 Лидер: {lead}\n💰 " + (f"Ставка: {st['price'] - st.get('step', 1)}⭐ · следующая {st['price']}⭐" if st["leader"] else f"Цена сообщения: {st['price']}⭐") + "\n"
                                                  f"⏳ До победы лидера: <b>{mm}:{ss:02d}</b>" + tail)
-            old = st.get("board")
+        if True:
             if old and self.delete:
                 try:
                     self.delete(chat, old)
@@ -144,6 +164,13 @@ class Auction:
                 new = self.post(chat, txt) if self.post else self.say(chat, txt)
             except Exception as e:
                 print("табло:", type(e).__name__, e)
+            if self.st is not st:                      # эвент закончился, пока табло отправлялось — убираем лишнее
+                if new and self.delete:
+                    try:
+                        self.delete(chat, new)
+                    except Exception:
+                        pass
+                return
             st["board"] = new
             st["board_t"] = time.time()
             self._save()
@@ -208,9 +235,10 @@ class Auction:
                 if st and time.time() - st["last"] >= st["idle"]:
                     self.finish()
                 elif st and time.time() - st.get("board_t", 0) >= 10:
-                    self.board(st["chat"])
+                    self._ev.set()                     # табло обновляет фоновый поток, чтобы финиш не ждал сети
             except Exception:
                 traceback.print_exc()
 
     def start_loop(self):
         threading.Thread(target=self.loop, daemon=True).start()
+        threading.Thread(target=self._worker, daemon=True).start()
