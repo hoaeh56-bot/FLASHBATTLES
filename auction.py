@@ -43,6 +43,7 @@ class Auction:
         self.pic = pic or say                # pic(chat, text): сообщение с картинкой (старт эвента и победа)
         self.lock = threading.RLock()
         self.st = None
+        self.maxmid = {}                      # chat -> самый большой id сообщения, который видел бот (для отсева старых/запоздавших)
         try:
             self.st = json.loads(db.get("auction") or "null")
         except ValueError:
@@ -80,7 +81,7 @@ class Auction:
                 virtual = False
             self.st = {"chat": int(chat), "slug": nft["slug"], "title": f"{nft['title']} #{nft['num']}", "price": int(start_price),
                        "start": int(start_price), "leader": None, "uname": "", "bids": 0, "last": time.time(), "idle": int(idle),
-                       "began": time.time(), "step": int(step), "income": 0, "virtual": virtual}
+                       "began": time.time(), "step": int(step), "income": 0, "virtual": virtual, "base_mid": self.maxmid.get(int(chat), 0), "last_mid": 0}
             self._save()
         self.pic(chat, f"🔥 <b>Эвент «Перебив»!</b>\nПриз: 💎 <b>{self.st['title']}</b>\n{'Каждое сообщение в чате — ставка, она растёт' if virtual else 'Каждое сообщение в чате стоит ⭐ и дорожает'} на {step}⭐ с каждой ставкой.\n"
                        f"Сейчас: <b>{start_price}⭐</b>. Если никто не перебьёт {fmt_t(idle)} — побеждает последний!\n🚫 Админы чата в эвенте не участвуют.")
@@ -93,6 +94,10 @@ class Auction:
             st = self.st
             if not st or int(chat) != st["chat"]:
                 return False
+            mid = int(mid or 0)
+            if mid and (mid <= st.get("base_mid", 0) or mid <= st.get("last_mid", 0)):
+                return False                       # сообщение старее начала эвента или старее текущей ставки — не ставка
+            st["last_mid"] = max(mid, st.get("last_mid", 0))
             paid = st["price"]
             prev = (st["leader"], st["uname"])
             st["leader"], st["uname"] = int(uid), uname or ""

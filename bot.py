@@ -347,8 +347,11 @@ def main(bot_factory=None, acc_factory=None):
 
     def consider(uid, uname, chat, mid, text, via):
         """Общая проверка: режим чата, эвенты, шанс, кулдаун, лимиты. via = откуда сообщение (bot/acc)."""
+        auction.maxmid[int(chat)] = max(auction.maxmid.get(int(chat), 0), int(mid or 0))
         if (text or "").startswith("/"):
             return
+        if (bot_id and int(uid) == int(bot_id)) or (acc.me is not None and int(uid) == int(acc.me.id)):
+            return                                               # сообщения самого бота и аккаунта выдачи (табло!) ставками не считаются
         if is_owner(chat, uid):                                  # владелец чата нигде не участвует: ни призы, ни эвенты, ни перебив
             return
         if auction.active(chat):                                 # идёт «Перебив»: сообщение = ставка, обычная раздача в этом чате на паузе
@@ -646,6 +649,40 @@ def main(bot_factory=None, acc_factory=None):
         for c in sorted(allowed_chats()):
             pic_start(c, txt)
         say(m.chat.id, f"Небопад запущен на {mins:g} мин., шанс ×{boost:g}, доля NFT +{getv('rain_add') * 100:g}%. Объявление отправлено в {len(allowed_chats())} чат(ов).")
+
+    @bot.message_handler(commands=["diag"])
+    def diag_cmd(m):
+        """/diag — в нужном чате (админ): проверяет, что именно бот может отправить сюда, и показывает точные ошибки."""
+        if not is_admin(m):
+            return
+        import io
+        chat = m.chat.id
+        out = [f"<b>Диагностика чата</b> <code>{chat}</code>"]
+        try:
+            me_m = bot.get_chat_member(chat, bot_id)
+            out.append(f"Статус бота: {esc(getattr(me_m, 'status', '?'))}")
+        except Exception as e:
+            out.append("get_chat_member: " + esc(str(e)[:150]))
+        data = open(pics._path("win"), "rb").read()
+
+        def b():
+            x = io.BytesIO(data)
+            x.name = "photo.jpg"
+            return x
+        for name, fn in (("текст", lambda: bot.send_message(chat, "diag: текст")),
+                         ("фото", lambda: bot.send_photo(chat, b(), caption="diag: фото")),
+                         ("документ", lambda: bot.send_document(chat, b(), caption="diag: документ")),
+                         ("фото без подписи", lambda: bot.send_photo(chat, b()))):
+            try:
+                r = fn()
+                out.append(f"✅ {name}")
+                try:
+                    bot.delete_message(chat, r.message_id)
+                except Exception:
+                    pass
+            except Exception as e:
+                out.append(f"❌ {name}: " + esc(str(e)[:200]))
+        say_raw(m.chat.id, "\n".join(out))
 
     @bot.message_handler(commands=["pereviv", "per", "pereb"])
     def per_cmd(m):

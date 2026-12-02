@@ -177,7 +177,9 @@ class Giver:
                     s = ev.sender or await ev.get_sender()          # у «min»-пользователей без access_hash Telethon падает — не страшно
                 except Exception:
                     s = None
-                if getattr(s, "bot", False):
+                if getattr(s, "bot", False) or getattr(ev, "out", False):
+                    return
+                if self.me is not None and int(uid) == int(self.me.id):
                     return
                 info = {"uid": int(uid), "uname": getattr(s, "username", "") or "", "chat": int(ev.chat_id),
                         "mid": int(ev.id), "text": ev.raw_text or ""}
