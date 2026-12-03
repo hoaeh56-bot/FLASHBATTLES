@@ -21,6 +21,11 @@ def init(path=None):
     CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, chat INTEGER, stars INTEGER, days INTEGER, charge TEXT DEFAULT '', ts INTEGER);
     CREATE TABLE IF NOT EXISTS ev_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER, kind TEXT, title TEXT, winner TEXT, ts INTEGER);
     CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, stars INTEGER, chat INTEGER DEFAULT 0, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS prizes(id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER, uid INTEGER, uname TEXT DEFAULT '', kind TEXT,
+        slug TEXT DEFAULT '', title TEXT DEFAULT '', stars INTEGER DEFAULT 0, source TEXT DEFAULT '', sub INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, err TEXT DEFAULT '', ts INTEGER, next_ts INTEGER DEFAULT 0,
+        paid_title TEXT DEFAULT '', notified INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS ix_prizes_status ON prizes(status, next_ts);
     CREATE TABLE IF NOT EXISTS drops(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, uname TEXT, chat INTEGER,
         kind TEXT, title TEXT, stars INTEGER DEFAULT 0, status TEXT, err TEXT DEFAULT '', ts INTEGER);
     """)
@@ -211,3 +216,33 @@ def spend_since(since):
     g = q("SELECT COALESCE(SUM(stars),0) s FROM drops WHERE status='ok' AND kind='gift' AND ts>=?", (since,))[0]["s"]
     n = q("SELECT COUNT(*) c FROM drops WHERE status='ok' AND kind='nft' AND ts>=?", (since,))[0]["c"]
     return g, n
+
+
+# ---------- очередь невыданных призов ----------
+def prize_add(chat, uid, uname, kind, source, slug="", title="", stars=0, sub=False):
+    return x("INSERT INTO prizes(chat,uid,uname,kind,slug,title,stars,source,sub,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+             (int(chat), int(uid), uname or "", kind, slug or "", title or "", int(stars or 0), source, int(bool(sub)), int(time.time()))).lastrowid
+
+
+def prize_get(pid):
+    r = q("SELECT * FROM prizes WHERE id=?", (int(pid),))
+    return dict(r[0]) if r else None
+
+
+def prize_set(pid, **kw):
+    if not kw:
+        return
+    cols = ", ".join(f"{k}=?" for k in kw)
+    x(f"UPDATE prizes SET {cols} WHERE id=?", (*kw.values(), int(pid)))
+
+
+def prizes_due(now=None):
+    return [dict(r) for r in q("SELECT * FROM prizes WHERE status='pending' AND next_ts<=? ORDER BY id", (int(now or time.time()),))]
+
+
+def prizes_open(limit=30):
+    return [dict(r) for r in q("SELECT * FROM prizes WHERE status IN ('pending','dead') ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def prize_uids():
+    return {r["uid"] for r in q("SELECT DISTINCT uid FROM prizes WHERE status='pending'")}

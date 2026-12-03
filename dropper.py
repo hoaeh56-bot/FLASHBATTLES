@@ -134,6 +134,7 @@ class Dropper:
         base = max(0.0, min(1.0, self._f("nft_share", "NFT_SHARE", st.default("nft_share"))))
         return min(1.0, base + (self._f("rain_add", "RAIN_ADD", st.default("rain_add")) if self.rain_left() else 0.0))
     min_len = property(lambda s: int(s._f("min_len", "MIN_LEN", st.default("min_len"))))
+    price_aware = property(lambda s: int(s._f("price_aware", "PRICE_AWARE", st.default("price_aware"))) == 1)
 
     @property
     def tiers(self):
@@ -332,7 +333,14 @@ class Dropper:
                 cat = [g for g in cat if g["stars"] <= bal]          # единственное ограничение: хватает ли звёзд на аккаунте
             if not cat:
                 raise LookupError("на аккаунте не хватает звёзд ни на один подарок")
-            return random.choice(cat)                                 # полностью случайный подарок, любая цена
+            if self.price_aware:                                      # бот читает цены каталога: дорогие подарки выпадают реже (вес 1/цена^TIER_EXP)
+                by = {}
+                for g in cat:
+                    by.setdefault(g["stars"], []).append(g)
+                prices = sorted(by)
+                price = random.choices(prices, weights=[1.0 / (p ** self.tier_exp) for p in prices], k=1)[0]
+                return random.choice([g for g in by[price] if not g["limited"]] or by[price])
+            return random.choice(cat)                                 # цены не учитываются: любой подарок равновероятно
         tiers = tiers or self.tiers
         left = self.day_budget_left() if left is None else left
         cat = [g for g in self.acc.catalog() if not g["sold_out"] and g["stars"] in tiers and (stars is None or g["stars"] == stars)]
@@ -354,8 +362,8 @@ class Dropper:
         stock = [g for g in self.acc.stock() if (not g.get("can_at") or g["can_at"] <= now) and g.get("id") not in skip]
         if not stock:
             raise LookupError("на складе нет NFT, готовых к выдаче")
-        if free:
-            g = random.choice(stock)                                  # любой NFT равновероятно
+        if free and not self.price_aware:
+            g = random.choice(stock)                                  # цены не учитываются: любой NFT равновероятно
             return g, len(stock), self.nft_price(g)
         rows = self.nft_weights(stock)
         g, price, _ = random.choices(rows, weights=[w for _, _, w in rows], k=1)[0]
@@ -403,7 +411,8 @@ class Dropper:
                                 db.drop_set(rec, "ok")
                                 return {"ok": True, "kind": "nft", "title": f"{g['title']} #{g['num']}", "stars": 0, "price": price}
                             raise last_e
-                        left = 10 ** 9 if (force is not None or free) else self.day_budget_left(chat=chat, sub=sub)
+                        # лимит звёзд: свободный режим и эвенты владельца без лимита; в чате подписчика лимит действует и на эвенты
+                        left = 10 ** 9 if (free or (force is not None and not sub)) else self.day_budget_left(chat=chat, sub=sub)
                         g = self.pick_gift(p["tiers"] if stars is None else [stars], left, stars, free)
                         rec = db.drop_start(uid, uname, chat, "gift", f"Подарок {g['stars']}⭐", g["stars"])
                         self.acc.send_gift(g["id"], uid, uname, text_comment)

@@ -20,6 +20,8 @@ import dropper as dr
 import giver as gv
 from auction import Auction, parse_time
 from events import Events, TITLES, prize_label
+from beacon import Beacon
+from payouts import Payouts
 from pics import Pics
 from subs import Subs, fmt_until, left_text
 
@@ -181,6 +183,8 @@ def main(bot_factory=None, acc_factory=None):
     subs = Subs(bot, cfg, say, pic_start, notify_admin, admin, bot_id)
     events = Events(drop, say, pic_start, notify_admin, join_markup)
     events.pic_win = pic_win
+    payouts = Payouts(drop, acc, say, pic_win, notify_admin)      # очередь призов: победитель не остаётся без приза
+    events.payouts = payouts
     def post(chat, text):
         text = foot(text)
         for body in ([emojis.fx(text), text] if emojis.fx(text) != text else [text]):
@@ -203,6 +207,9 @@ def main(bot_factory=None, acc_factory=None):
                 acc.delete_msg(chat, mid)
     auction = Auction(acc, say, pic_start, post, delete)
     auction.pic_big = pic_big
+    auction.payouts = payouts
+    auction.notify_admin = notify_admin
+    beacon = Beacon(lambda: allowed_chats() | db.sub_chats(), post, delete, drop, events, auction, drop.inventory)
     auction.after_price = lambda: max(0, int(drop._f("after_price", "AFTER_PRICE", 20)))
 
     # ---------- права и чаты ----------
@@ -385,6 +392,7 @@ def main(bot_factory=None, acc_factory=None):
             return                                               # сообщения самого бота и аккаунта выдачи (табло!) ставками не считаются
         if is_owner(chat, uid):                                  # владелец чата нигде не участвует: ни призы, ни эвенты, ни перебив
             return
+        payouts.seen(uid)                                        # у человека есть невыданный приз: он снова написал, пробуем выдать сразу
         if auction.active(chat):                                 # идёт «Перебив»: сообщение = ставка, обычная раздача в этом чате на паузе
             if first_time(chat, mid) and uid != admin and not chat_admin_cached(chat, uid):   # админы чата в «Перебиве» не участвуют
                 auction.on_message(uid, uname, chat, mid, text)
@@ -786,13 +794,52 @@ def main(bot_factory=None, acc_factory=None):
                    "Настройки: /set eco_share, /set pereb_price, /set pereb_step, /set sub_price")
         say_raw(m.chat.id, "\n".join(out))
 
+    @bot.message_handler(commands=["prizes", "призы"])
+    def prizes_cmd(m):
+        if not is_admin(m):
+            return
+        a = (m.text or "").split()[1:]
+        if a and a[0] == "retry":
+            n = payouts.retry(int(a[1]) if len(a) > 1 and a[1].isdigit() else None)
+            return say(m.chat.id, f"🔁 Выдано призов: {n}\n" + payouts.report())
+        if a and a[0] == "drop" and len(a) > 1 and a[1].isdigit():
+            payouts.drop_prize(int(a[1]))
+            return say(m.chat.id, "Убрано из очереди.\n" + payouts.report())
+        say(m.chat.id, "<b>🎁 Очередь призов</b>\n" + payouts.report())
+
+    @bot.message_handler(commands=["beacon", "анонс"])
+    def beacon_cmd(m):
+        if not is_admin(m):
+            return
+        a = (m.text or "").split()[1:]
+        if a and a[0] in ("on", "вкл"):
+            if m.chat.type in ("private", "channel"):
+                beacon.set_on(True)
+            else:
+                beacon.set_chat(m.chat.id, True)
+            return say(m.chat.id, "📡 Анонсы включены.")
+        if a and a[0] in ("off", "выкл"):
+            if m.chat.type in ("private", "channel"):
+                beacon.set_on(False)
+            else:
+                beacon.set_chat(m.chat.id, False)
+            return say(m.chat.id, "📡 Анонсы выключены" + (" в этом чате." if m.chat.type not in ("private", "channel") else "."))
+        if a and a[0] in ("now", "сейчас"):
+            n = beacon.send_all() if m.chat.type in ("private", "channel") else int(beacon.send(m.chat.id, force=True))
+            return say(m.chat.id, f"📣 Отправлено: {n}")
+        if a and a[0].isdigit():
+            beacon.set_minutes(int(a[0]))
+            return say(m.chat.id, f"📡 Анонсы раз в {beacon.minutes} мин.")
+        say(m.chat.id, f"📡 <b>Анонсы «в строю»</b>: {'ВКЛ' if beacon.on else 'ВЫКЛ'}, раз в {beacon.minutes} мин.\n/beacon on|off · /beacon 30 · /beacon now")
+
     def parse_event(tokens):
         """['lottery', '5', 'nft'] -> (тип, минуты, приз, слово, множитель) или ValueError."""
         if not tokens:
             raise ValueError("нет типа эвента")
-        kind = {"лотерея": "lottery", "гонка": "race", "слово": "word", "счастье": "happy", "happy": "happy"}.get(tokens[0].lower(), tokens[0].lower())
-        if kind not in ("lottery", "race", "word", "happy"):
-            raise ValueError("тип эвента: lottery, race, word, happy")
+        kind = {"лотерея": "lottery", "гонка": "race", "слово": "word", "счастье": "happy", "happy": "happy",
+                "математика": "math", "число": "guess", "угадай": "guess"}.get(tokens[0].lower(), tokens[0].lower())
+        if kind not in ("lottery", "race", "word", "happy", "math", "guess"):
+            raise ValueError("тип эвента: lottery, race, word, happy, math, guess")
         prize, nums, word = {"kind": "gift", "stars": None}, [], None
         for t in tokens[1:]:
             tl = t.lower()
@@ -800,11 +847,13 @@ def main(bot_factory=None, acc_factory=None):
                 prize["kind"] = tl
             elif re.fullmatch(r"\d+(⭐|s|зв|stars?)", tl):
                 prize["stars"] = int(re.match(r"\d+", tl).group())
+            elif re.fullmatch(r"[xхw]\d{1,2}", tl):              # x3: лотерея на 3 победителей
+                prize["winners"] = int(tl[1:])
             elif re.fullmatch(r"\d+([.,]\d+)?", tl):
                 nums.append(float(tl.replace(",", ".")))
             elif kind == "word" and not word:
                 word = t
-        default_min = {"lottery": 5, "race": 10, "word": 10, "happy": 30}[kind]
+        default_min = {"lottery": 5, "race": 10, "word": 10, "happy": 30, "math": 3, "guess": 5}[kind]
         minutes = nums[0] if nums else default_min
         if not 0.5 <= minutes <= 720:
             raise ValueError("время эвента от 0.5 до 720 минут")
@@ -832,7 +881,7 @@ def main(bot_factory=None, acc_factory=None):
         sub = (not is_owner_id(uid)) and chat_mode(chat) == "sub"
         if chat_mode(chat) is None and not is_owner_id(uid):
             raise PermissionError("в этом чате нет активной подписки")
-        events.start(chat, kind, minutes, prize, by=uid, sub=sub, word=word, boost=boost)
+        events.start(chat, kind, minutes, prize, by=uid, sub=sub, word=word, boost=boost, winners=prize.get("winners", 1))
 
     @bot.message_handler(commands=["event", "events"])
     def event_cmd(m):
@@ -1073,6 +1122,7 @@ def main(bot_factory=None, acc_factory=None):
             [("📊 Статус", "adm:status"), ("⚙️ Настройки", "adm:set")],
             [("🎉 Эвенты", "adm:ev"), ("💳 Подписки", "adm:subs")],
             [("🎛 Пресеты", "adm:pre"), ("😀 Эмодзи", "adm:emoji")],
+            [("🎁 Невыданные призы", "adm:pz"), ("📡 Анонсы «в строю»", "adm:bc")],
             [("⏯ Вкл/Выкл раздачу", "adm:toggle"), ("📖 Справка", "adm:help")]])
 
     back = [("⬅️ Назад", "adm:home")]
@@ -1090,8 +1140,9 @@ def main(bot_factory=None, acc_factory=None):
             [("Шанс −1%", f"sc:{chat}:ch:-1"), ("Шанс +1%", f"sc:{chat}:ch:1")],
             [("🎟 Лотерея", f"sc:{chat}:ev:lot"), ("🚀 Гонка", f"sc:{chat}:ev:race")],
             [("⚡ Слово", f"sc:{chat}:ev:word"), ("🍀 Счастливый час", f"sc:{chat}:ev:happy")],
-            [("⛔ Стоп эвент", f"sc:{chat}:ev:stop"), ("📖 Справка", f"sc:{chat}:help")],
-            [("⬅️ Назад", "sc:home")]])
+            [("🧮 Математика", f"sc:{chat}:ev:math"), ("🔢 Угадай число", f"sc:{chat}:ev:guess")],
+            [("📡 Анонс «в строю»: " + ("вкл" if beacon.chat_on(chat) else "выкл"), f"sc:{chat}:bc"), ("⛔ Стоп эвент", f"sc:{chat}:ev:stop")],
+            [("📖 Справка", f"sc:{chat}:help"), ("⬅️ Назад", "sc:home")]])
 
     @bot.message_handler(commands=["admin"], func=lambda m: m.chat.type == "private")
     def admin_cmd(m):
@@ -1107,15 +1158,28 @@ def main(bot_factory=None, acc_factory=None):
         db.put("chance", v)
         return v
 
+    EV_PRESETS = {   # код кнопки -> (эвент, минуты, приз, слово, подпись)
+        "lot": ("lottery", 5, {"kind": "gift", "stars": None}, None, "Лотерея"),
+        "lotn": ("lottery", 5, {"kind": "nft", "stars": None}, None, "Лотерея NFT"),
+        "lot3": ("lottery", 5, {"kind": "gift", "stars": None, "winners": 3}, None, "Лотерея на 3 победителей"),
+        "xlot": ("lottery", 2, {"kind": "gift", "stars": None}, None, "Экспресс-лотерея 2 мин"),
+        "race": ("race", 10, {"kind": "gift", "stars": None}, None, "Гонка"),
+        "race5": ("race", 5, {"kind": "gift", "stars": None}, None, "Быстрая гонка 5 мин"),
+        "word": ("word", 10, {"kind": "gift", "stars": None}, None, "Слово"),
+        "blitz": ("word", 1, {"kind": "gift", "stars": None}, None, "Блиц-слово 1 мин"),
+        "math": ("math", 3, {"kind": "gift", "stars": None}, None, "Математика"),
+        "mathn": ("math", 3, {"kind": "nft", "stars": None}, None, "Математика на NFT"),
+        "guess": ("guess", 5, {"kind": "gift", "stars": None}, None, "Угадай число"),
+        "happy": ("happy", 30, {"kind": "gift", "stars": None}, None, "Счастливый час"),
+    }
+
     def apply_event(uid, chat, code):
-        """Кнопки эвентов: lot, lotn (NFT), race, word, happy, stop."""
+        """Кнопки эвентов (см. EV_PRESETS) и stop."""
         if code == "stop":
             return "Остановлено." if events.stop(chat) else "Эвентов нет."
-        spec = {"lot": ("lottery", 5, {"kind": "gift", "stars": None}), "lotn": ("lottery", 5, {"kind": "nft", "stars": None}),
-                "race": ("race", 10, {"kind": "gift", "stars": None}), "word": ("word", 10, {"kind": "gift", "stars": None}),
-                "happy": ("happy", 30, {"kind": "gift", "stars": None})}[code]
-        start_event(uid, chat, spec[0], spec[1], spec[2], None, 2.0 if is_owner_id(uid) else 1.5)
-        return f"Эвент «{TITLES[spec[0]]}» запущен"
+        kind, minutes, prize, word, label = EV_PRESETS[code]
+        start_event(uid, chat, kind, minutes, dict(prize), word, 2.0 if is_owner_id(uid) else 1.5)
+        return f"Эвент «{label}» запущен"
 
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("adm:"))
     def adm_cb(c):
@@ -1167,7 +1231,16 @@ def main(bot_factory=None, acc_factory=None):
                     [("🎟 Лотерея", f"adm:evs:{chat}:lot"), ("💎 Лотерея NFT", f"adm:evs:{chat}:lotn")],
                     [("🚀 Гонка", f"adm:evs:{chat}:race"), ("⚡ Слово", f"adm:evs:{chat}:word")],
                     [("🍀 Счастливый час ×2", f"adm:evs:{chat}:happy"), ("⛔ Стоп", f"adm:evs:{chat}:stop")],
-                    [("🔥 Перебив", f"adm:pb:{chat}")], [("⬅️ К чатам", "adm:ev")]]))
+                    [("🧮 Математика", f"adm:evs:{chat}:math"), ("🔢 Угадай число", f"adm:evs:{chat}:guess")],
+                    [("🔥 Перебив", f"adm:pb:{chat}"), ("✨ Ещё эвенты", f"adm:evm:{chat}")], [("⬅️ К чатам", "adm:ev")]]))
+            elif act == "evm":
+                chat = int(parts[2])
+                edit(c, f"<b>✨ Ещё эвенты · чат {chat}</b>\nБыстрые пресеты. Приз за звёзды выбирается из каталога случайно, победитель получает его автоматически.", kb([
+                    [("⚡ Блиц-слово 1 мин", f"adm:evs:{chat}:blitz"), ("🎟 Экспресс-лотерея 2 мин", f"adm:evs:{chat}:xlot")],
+                    [("🎟 Лотерея на 3 победителей", f"adm:evs:{chat}:lot3"), ("🏁 Гонка 5 мин", f"adm:evs:{chat}:race5")],
+                    [("💎 Математика на NFT", f"adm:evs:{chat}:mathn"), ("💎 Лотерея NFT", f"adm:evs:{chat}:lotn")],
+                    [("🌧 Небопад 5 мин", "adm:rain"), ("⛔ Стоп", f"adm:evs:{chat}:stop")],
+                    [("⬅️ Назад", f"adm:evc:{chat}")]]))
             elif act == "pb":
                 chat = int(parts[2])
                 if auction.active():
@@ -1201,6 +1274,27 @@ def main(bot_factory=None, acc_factory=None):
             elif act == "evs":
                 msg = apply_event(uid, int(parts[2]), parts[3])
                 return bot.answer_callback_query(c.id, msg)
+            elif act == "pz":
+                edit(c, "<b>🎁 Очередь призов</b>\n" + payouts.report(), kb([[("🔁 Выдать всё сейчас", "adm:pzr")], back]))
+            elif act == "pzr":
+                n = payouts.retry()
+                bot.answer_callback_query(c.id, f"Выдано призов: {n}")
+                edit(c, "<b>🎁 Очередь призов</b>\n" + payouts.report(), kb([[("🔁 Выдать всё сейчас", "adm:pzr")], back]))
+                return
+            elif act == "bc":
+                if len(parts) > 2:
+                    if parts[2] == "tog":
+                        beacon.set_on(not beacon.on)
+                    elif parts[2] == "min":
+                        beacon.set_minutes(int(parts[3]))
+                    elif parts[2] == "now":
+                        n = beacon.send_all()
+                        bot.answer_callback_query(c.id, f"Анонс отправлен в чатов: {n}")
+                edit(c, f"<b>📡 Анонсы «бот в строю»</b>\nСтатус: <b>{'ВКЛ' if beacon.on else 'ВЫКЛ'}</b> · раз в {beacon.minutes} мин · чатов: {len(allowed_chats())}\n"
+                        "Бот пишет, что он на посту, и заманивает свежей статистикой. Старый анонс удаляется.", kb([
+                    [("⏸ Выключить" if beacon.on else "▶️ Включить", "adm:bc:tog")],
+                    [("30 мин", "adm:bc:min:30"), ("1 час", "adm:bc:min:60"), ("2 часа", "adm:bc:min:120"), ("6 часов", "adm:bc:min:360")],
+                    [("📣 Отправить сейчас", "adm:bc:now")], back]))
             elif act == "subs":
                 edit(c, subs_text(), kb([back]))
             elif act == "emoji":
@@ -1259,6 +1353,10 @@ def main(bot_factory=None, acc_factory=None):
                 t, mk = chat_panel(chat)
                 edit(c, t, mk)
                 return bot.answer_callback_query(c.id, msg)
+            elif parts[2] == "bc":
+                beacon.set_chat(chat, not beacon.chat_on(chat))
+                t, mk = chat_panel(chat)
+                edit(c, t, mk)
             elif parts[2] == "help":
                 edit(c, helpdoc.sub_help(subs.price(), sub_caps()), kb([[("⬅️ Назад", f"sc:{chat}")]]))
             bot.answer_callback_query(c.id)
@@ -1324,6 +1422,8 @@ def main(bot_factory=None, acc_factory=None):
     threading.Thread(target=auto_loop, daemon=True).start()
     auction.start_loop()
     events.start_loop()
+    payouts.start_loop()
+    beacon.start_loop()
     subs.start_loop()
     if acc.authorized:
         def emoji_boot():

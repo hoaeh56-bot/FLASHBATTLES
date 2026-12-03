@@ -44,6 +44,8 @@ class Auction:
         self.lock = threading.RLock()
         self.st = None
         self.after_price = lambda: 20         # цена сообщения после эвента (бот.py подставляет настройку AFTER_PRICE)
+        self.payouts = None                   # очередь призов (payouts.py): финиш выдаёт приз через неё, с запасными вариантами и повторами
+        self.notify_admin = lambda t: None
         self._ev = threading.Event()
         self.maxmid = {}                      # chat -> самый большой id сообщения, который видел бот (для отсева старых/запоздавших)
         try:
@@ -72,12 +74,15 @@ class Auction:
             if not nft:
                 raise LookupError(f"NFT «{slug}» нет на складе аккаунта выдачи")
             warn = ""
+            if nft.get("can_at") and nft["can_at"] > time.time():
+                warn = ("⚠️ Этот NFT нельзя передавать до " + time.strftime("%H:%M", time.localtime(nft["can_at"])) + " (ограничение сервера). "
+                        "Если эвент закончится раньше, победитель получит запасной NFT или подарок за звёзды.\n")
             try:
                 self.acc.set_paid_price(chat, start_price)
             except Exception as e:                              # нет прав админа у аккаунта: эвент идёт без платных сообщений, ставка = сообщение
                 print("цена сообщения не поставлена:", type(e).__name__, e)
                 virtual = True
-                warn = ("⚠️ Аккаунту выдачи нужны права админа в чате (изменение платных сообщений) — сообщения остаются бесплатными, "
+                warn += ("⚠️ Аккаунту выдачи нужны права админа в чате (изменение платных сообщений) — сообщения остаются бесплатными, "
                         "перебив идёт «виртуально»: ставка = любое сообщение, цена растёт на табло.")
             else:
                 virtual = False
@@ -218,14 +223,28 @@ class Auction:
             print("не сбросил цену:", type(e).__name__, e)
         if not st["leader"]:
             return self.say(chat, f"🏁 Эвент закончился: никто не сделал ставку. Цена сообщения теперь {self.after_price()}⭐.")
-        try:
-            nft = next(g for g in self.acc.stock(max_age=0) if (g.get("slug") or "").lower() == st["slug"].lower())
-            self.acc.transfer(nft, st["leader"], st["uname"])
-            who = _who(st["leader"], st["uname"])
-            getattr(self, "pic_big", self.pic)(chat, f"🏆 <b>Победитель: {who}!</b>\nПриз 💎 {st['title']} отправлен. Последняя ставка: {st['price'] - st.get('step', 1)}⭐, всего ставок: {st['bids']}.")
-        except Exception as e:
-            traceback.print_exc()
-            self.say(chat, f"🏁 Эвент закончился, победитель id{st['leader']}, но отправить приз не вышло ({type(e).__name__}). Админ разберётся.")
+        who = _who(st["leader"], st["uname"])
+        if self.payouts is None:                      # запасной путь без очереди (не должен срабатывать в боте)
+            try:
+                nft = next(g for g in self.acc.stock(max_age=0) if (g.get("slug") or "").lower() == st["slug"].lower())
+                self.acc.transfer(nft, st["leader"], st["uname"])
+                return getattr(self, "pic_big", self.pic)(chat, f"🏆 <b>Победитель: {who}!</b>\nПриз 💎 {st['title']} отправлен.")
+            except Exception as e:
+                self.notify_admin(f"⚠️ Перебив: приз не выдан ({type(e).__name__}: {e}), победитель {who}")
+                return self.say(chat, f"🏁 Эвент закончился, победитель {who}. Приз 💎 {st['title']} отправим вручную.")
+        # приз записывается в очередь ДО отправки: что бы ни случилось, победитель его получит
+        pid = self.payouts.add(chat, st["leader"], st["uname"], "nft", "Перебив", slug=st["slug"], title=st["title"])
+        res = self.payouts.pay(pid)
+        last = st["price"] - st.get("step", 1)
+        if res.get("ok"):
+            what = f"💎 {st['title']}" if res["kind"] == "nft" and not res.get("fallback") else (
+                f"💎 NFT {res['title']}" if res["kind"] == "nft" else f"🎁 подарок {res['title']}")
+            extra = "\nℹ️ Выбранный NFT передать не получилось, поэтому приз заменён равноценным запасным." if res.get("fallback") else ""
+            return getattr(self, "pic_big", self.pic)(chat, f"🏆 <b>Победитель: {who}!</b>\nПриз {what} отправлен. Последняя ставка: {last}⭐, всего ставок: {st['bids']}.{extra}")
+        hint = (" Аккаунт выдачи не знает победителя: напиши ему любое сообщение или поставь @username в профиле, и приз придёт сразу."
+                if res.get("peer") else "")
+        getattr(self, "pic_big", self.pic)(chat, f"🏆 <b>Победитель: {who}!</b>\nПриз 💎 {st['title']} закреплён за тобой и выдастся автоматически, "
+                                               f"как только получится.{hint}\nПоследняя ставка: {last}⭐, всего ставок: {st['bids']}.")
 
     def loop(self):
         while True:
