@@ -1,0 +1,1 @@
+{"name":"flash-deposit-bot","version":"1.0.0","description":"Бот-депозит: ставки на 🎰🎯⚽🏀, пополнение и вывод Stars","main":"bot.js","scripts":{"start":"node bot.js","test":"node test/run-test.js"},"engines":{"node":">=18"},"license":"UNLICENSED"}

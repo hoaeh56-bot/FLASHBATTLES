@@ -1,0 +1,10 @@
+[Unit]
+Description=Flash Deposit Bot
+After=network.target
+[Service]
+WorkingDirectory=/opt/flash-deposit-bot
+EnvironmentFile=/opt/flash-deposit-bot/.env
+ExecStart=/usr/bin/node bot.js
+Restart=always
+[Install]
+WantedBy=multi-user.target
