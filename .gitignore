@@ -1,6 +1,4 @@
 .env
-*.db
-*.session
-*.session-journal
-__pycache__/
-*.pyc
+data.json
+data.json.tmp
+node_modules/
